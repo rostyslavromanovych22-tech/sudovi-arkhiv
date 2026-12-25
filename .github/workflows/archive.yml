@@ -1,0 +1,73 @@
+# Розміщується в публічному репозиторії sudovi-arkhiv як .github/workflows/archive.yml (поруч у корені — split_archive.py).
+# Рішення ЄДРСР за 2018 рік … позаторік -> гілка data: c/ (картки за номером справи), u/ (адреси текстів), dicts.json, meta.json.
+# Поточний, минулий і позаминулий роки щодня збирає sudovi-dani; позаминулий є в обох, щоб у січні нічого не зникало.
+# Суди дописують і знеособлюють давні рішення, тому архів перебудовується щомісяця (одна версія, без історії).
+name: archive
+
+on:
+  push:
+    branches: [main]
+    paths: [split_archive.py, .github/workflows/archive.yml]
+  schedule:
+    - cron: '41 0 3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: archive
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: Архіви ЄДРСР
+        run: |
+          python3 - > list.txt <<'PY'
+          import datetime, json, subprocess, sys
+          want = {str(y) for y in range(2018, datetime.date.today().year - 1)}
+          q = 'https://data.gov.ua/api/3/action/package_search?q=%D0%84%D0%B4%D0%B8%D0%BD%D0%B8%D0%B9%20%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D0%B2%D0%BD%D0%B8%D0%B9%20%D1%80%D0%B5%D1%94%D1%81%D1%82%D1%80%20%D1%81%D1%83%D0%B4%D0%BE%D0%B2%D0%B8%D1%85%20%D1%80%D1%96%D1%88%D0%B5%D0%BD%D1%8C&fq=organization:derzhavna-sudova-administratsiia-ukrayiny&rows=100'
+          r = json.loads(subprocess.run(['curl', '-fsS', '--retry', '5', '--retry-all-errors', '-m', '90', q], capture_output=True, check=True).stdout)
+          found = {}
+          for p in r['result']['results']:
+              for x in p.get('resources', []):
+                  for y in want:
+                      if x.get('url', '').endswith(f'edrsr_data_{y}.zip'):
+                          found[y] = x['url']
+          if want - set(found):
+              sys.exit(f'Немає архівів за {sorted(want - set(found))}')
+          for y in sorted(found):
+              print(y, found[y])
+          PY
+          cat list.txt
+          mkdir zip
+          while read -r y u; do curl -fsS --retry 5 --retry-all-errors -m 1800 -o "zip/edrsr_data_$y.zip" "$u"; done < list.txt
+          df -h . | tail -1
+      - name: Зібрати
+        run: |
+          set -o pipefail
+          R=$(python3 split_archive.py out zip/*.zip --jobs 4 | tee /dev/stderr | tail -1)
+          echo "::notice::$R"
+          rm -rf zip; df -h . | tail -1
+      - name: Опублікувати
+        run: |
+          cd out
+          git init -q -b data
+          git config user.name "sudovi-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config core.compression 9
+          REMOTE="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}"
+          push() { for i in 1 2 3; do git push -qf "$REMOTE" "$1" && return 0; sleep 30; done; return 1; }
+          # GitHub приймає до 2 ГБ за раз: частинами в тимчасову гілку, а data перемикаємо наприкінці
+          git add u && git commit -qm "Адреси текстів" && push data:refs/heads/next
+          for h in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
+            git add c/$h* && git commit -qm "Справи $h"
+            case $h in 7|f) push data:refs/heads/next ;; esac
+          done
+          git add -A && git commit -qm "Архів ЄДРСР" && push data:refs/heads/next
+          push data:refs/heads/data
+          git push -q "$REMOTE" --delete next
